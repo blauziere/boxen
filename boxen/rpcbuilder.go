@@ -12,15 +12,13 @@ func (b *Boxen) Builder(
 	ctx context.Context,
 	req *boxenprotov1.BuilderRequest,
 ) (*boxenprotov1.BuilderResponse, error) {
-	_ = ctx
-
 	b.l.Debug("builder request received")
 
 	switch req.GetRequest().(type) {
 	case *boxenprotov1.BuilderRequest_PackageInfoRequest:
 		return b.buildSendPackageInfo()
 	case *boxenprotov1.BuilderRequest_PackageCompleteRequest:
-		return b.buildProcessPackageDone()
+		return b.buildProcessPackageDone(ctx)
 	}
 
 	// we just send empty response for log things of course
@@ -43,8 +41,14 @@ func (b *Boxen) buildSendPackageInfo() (*boxenprotov1.BuilderResponse, error) {
 	}, nil
 }
 
-func (b *Boxen) buildProcessPackageDone() (*boxenprotov1.BuilderResponse, error) {
-	b.agentDone <- struct{}{}
+func (b *Boxen) buildProcessPackageDone(
+	ctx context.Context,
+) (*boxenprotov1.BuilderResponse, error) {
+	select {
+	case b.agentDone <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	return &boxenprotov1.BuilderResponse{
 		Response: &boxenprotov1.BuilderResponse_PackageCompleteResponse{

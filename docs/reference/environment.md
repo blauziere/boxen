@@ -13,11 +13,13 @@ Host variables affect the CLI launching the builder. Runtime variables must be s
 | `BOXEN_IMAGE_TAG` | `latest` | Default `--imageTag`, subject to resolved version substitution |
 | `BOXEN_TARGET_PLATFORM` | `linux/amd64` | Default accepted platform flag; currently not passed to Docker run |
 | `BOXEN_LISTEN_HOST` | `[::]` | Host RPC listener bind address |
+| `BOXEN_LISTEN_PORT` | `0` | Host RPC listener bind port; `0` lets the OS allocate a port |
 | `BOXEN_SERVER_HOST` | Supplied by host CLI | Builder agent's host RPC address |
+| `BOXEN_SERVER_PORT` | Supplied by host CLI, otherwise `10329` | Builder agent's host RPC port |
 | `BOXEN_VM_CONSOLE` | Unset | Exact value `true` selects the builder's interactive-console preparation mode |
 | `BOXEN_SCRAPLI_LOG_LEVEL` | `warn` | Agent console library logging level; set `debug` for protocol diagnostics |
 
-The host currently uses fixed TCP port 10329. `BOXEN_LISTEN_PORT` is declared but not used. `BOXEN_LISTEN_HOST` does not change the host address advertised to the builder.
+`BOXEN_LISTEN_HOST` does not change the host address advertised to the builder. The host CLI passes its actual bound port to the builder. Older builder images that ignore `BOXEN_SERVER_PORT` require the host to set `BOXEN_LISTEN_PORT=10329`.
 
 Example with a custom local runtime image:
 

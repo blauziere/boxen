@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 
 	boxenconstants "github.com/carlmontanari/boxen/constants"
 	boxenerrors "github.com/carlmontanari/boxen/errors"
@@ -16,11 +18,14 @@ func (b *Boxen) getListener(ctx context.Context) (net.Listener, error) {
 		boxenconstants.DefaultListenHost,
 	)
 
-	port := boxenconstants.DefaultBoxenListenPort
+	port := boxenutil.GetEnvStrOrDefault(boxenconstants.EnvListenPort, "0")
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return nil, fmt.Errorf("invalid %s %q: %w", boxenconstants.EnvListenPort, port, err)
+	}
 
 	l := &net.ListenConfig{}
 
-	lis, err := l.Listen(ctx, "tcp", fmt.Sprintf("%s:%d", host, port))
+	lis, err := l.Listen(ctx, "tcp", net.JoinHostPort(strings.Trim(host, "[]"), port))
 	if err != nil {
 		b.l.Error(
 			"failed establishing listener",

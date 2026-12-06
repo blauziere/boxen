@@ -20,7 +20,7 @@ Vendor disk + YAML profile + companion files
                     │
                     ▼
              Host: boxen build
-                    │  gRPC / TCP 10329
+                    │  gRPC / per-build TCP port
                     ▼
           Privileged builder container
           convert → boot → configure → stop

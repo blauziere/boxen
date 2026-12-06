@@ -2,7 +2,9 @@ package boxen
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -11,6 +13,12 @@ import (
 	boxencontainertypes "github.com/carlmontanari/boxen/container/types"
 	boxenerrors "github.com/carlmontanari/boxen/errors"
 	boxenutil "github.com/carlmontanari/boxen/util"
+	"github.com/google/uuid"
+)
+
+const (
+	buildCommitTimeout = 30 * time.Minute
+	buildDockerTimeout = 30 * time.Second
 )
 
 // Build runs the build process -- this is the build process from the users perspective -- i.e. on
@@ -23,7 +31,7 @@ func (b *Boxen) Build(
 	profile,
 	platform string,
 	vmConsole bool,
-) error {
+) (buildErr error) {
 	b.l.Info("boxen build starting...")
 
 	b.l.Debug(
@@ -46,12 +54,43 @@ func (b *Boxen) Build(
 		return err
 	}
 
+	builderName := fmt.Sprintf("boxen-%s-builder-%s", b.p.Name, uuid.NewString())
+	builderImage := buildGetBuilderImage()
+
+	var imageRef, reservationID string
+	var retainReservation bool
+
+	if !vmConsole {
+		imageRef = buildImageReference(imageRegistry, imageTag, b.p.Name, b.p.ResolvedVersion)
+
+		var err error
+		reservationID, err = b.c.ReserveImage(ctx, builderImage, imageRef, builderName)
+		if err != nil {
+			b.l.Error("cannot reserve output image", "error", err.Error())
+
+			return err
+		}
+
+		defer func() {
+			if !retainReservation {
+				if err := b.removeBuildContainer(ctx, reservationID); err != nil {
+					buildErr = errors.Join(buildErr, err)
+				}
+			}
+		}()
+	}
+
 	lis, err := b.getListener(ctx)
 	if err != nil {
 		b.l.Error("failed creating listener", "error", err.Error())
 
 		return err
 	}
+
+	defer b.s.Stop()
+
+	// getListener always binds a TCP listener.
+	port := lis.Addr().(*net.TCPAddr).Port //nolint:forcetypeassert
 
 	b.l.Debug(
 		"starting server listener",
@@ -62,8 +101,7 @@ func (b *Boxen) Build(
 	errs := make(chan error, 1)
 
 	go func() {
-		err = b.s.Serve(lis)
-		if err != nil {
+		if err := b.s.Serve(lis); err != nil {
 			errs <- err
 		}
 	}()
@@ -79,10 +117,10 @@ func (b *Boxen) Build(
 		ctx,
 		b.l,
 		&boxencontainertypes.RunConfig{
-			Name:  fmt.Sprintf("boxen-%s-builder", b.p.Name),
-			Image: buildGetBuilderImage(),
+			Name:  builderName,
+			Image: builderImage,
 			// Platform: platform,
-			Env:      buildBuilderEnv(ourAddr, vmConsole),
+			Env:      buildBuilderEnv(ourAddr, port, vmConsole),
 			Volumes:  buildBuilderVolumes(),
 			Detached: true,
 			// dont remove! we'll be committing the image to our new final image
@@ -97,12 +135,44 @@ func (b *Boxen) Build(
 		return err
 	}
 
-	b.l.Debug("build container launched")
+	b.l.Info("build container launched", "name", builderName, "id", containerID)
+
+	err = b.waitForBuild(ctx, containerID, errs, vmConsole)
+	if err != nil {
+		b.l.Error("builder did not complete", "error", err.Error())
+
+		return err
+	}
+
+	if vmConsole {
+		return nil
+	}
+
+	retainReservation, err = b.finalizeBuild(ctx, containerID, imageRef)
+	if retainReservation {
+		b.l.Error("image publication could not be confirmed; keeping reservation",
+			"image", imageRef, "reservation", reservationID, "error", err.Error())
+	} else if err != nil {
+		b.l.Error("failed finalizing image", "image", imageRef, "error", err.Error())
+	}
+
+	return err
+}
+
+func (b *Boxen) waitForBuild(
+	ctx context.Context,
+	containerID string,
+	errs <-chan error,
+	vmConsole bool,
+) error {
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+
+	exited := make(chan error, 1)
+	go func() { exited <- b.c.Wait(waitCtx, containerID) }()
 
 	select {
-	case err = <-errs:
-		b.l.Error("received error from grpc server, exiting", "error", err.Error())
-
+	case err := <-errs:
 		return err
 	case <-ctx.Done():
 		b.l.Info("context cancelled, exiting")
@@ -115,47 +185,92 @@ func (b *Boxen) Build(
 
 		b.l.Info("done reported, finalizing image")
 
-		// tiny sleep to ensure container has exited
-		time.Sleep(time.Second)
+		exitCtx, cancelExit := context.WithTimeout(ctx, buildDockerTimeout)
+		defer cancelExit()
+
+		select {
+		case err := <-exited:
+			return err
+		case <-exitCtx.Done():
+			return fmt.Errorf(
+				"waiting for builder %s after packaging: %w",
+				containerID,
+				exitCtx.Err(),
+			)
+		}
 	case <-b.agentExited:
 		return fmt.Errorf("%w: agent exited, stopping boxen", boxenerrors.ErrBoxen)
+	case err := <-exited:
+		if err != nil {
+			return err
+		}
+
+		return fmt.Errorf(
+			"%w: builder %s exited before reporting completion",
+			boxenerrors.ErrBoxen,
+			containerID,
+		)
 	}
+}
 
-	var imageID strings.Builder
-
-	if imageRegistry != "" {
-		imageID.WriteString(imageRegistry)
-		imageID.WriteString("/")
-	}
-
-	if imageTag == "latest" && b.p.ResolvedVersion != "" {
-		imageTag = b.p.ResolvedVersion
-	}
-
-	fmt.Fprintf(&imageID, "boxen-%s:%s", b.p.Name, imageTag)
-
+func (b *Boxen) finalizeBuild(
+	ctx context.Context, containerID, imageRef string,
+) (retainReservation bool, err error) {
 	natPorts := b.p.VirtualMachine.GetNatPorts()
 	if b.p.VirtualMachine.ManagementPassthrough {
 		natPorts = nil
 	}
 
-	err = b.c.Commit(
-		ctx,
-		b.l,
-		containerID,
-		imageID.String(),
-		natPorts,
-	)
-	if err != nil {
-		return err
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 
-	err = b.c.Rm(ctx, b.l, containerID)
+	commitCtx, cancelCommit := context.WithTimeout(ctx, buildCommitTimeout)
+	imageID, err := b.c.Commit(commitCtx, b.l, containerID, natPorts)
+	commitErr := commitCtx.Err()
+	cancelCommit()
 	if err != nil {
-		return err
+		return false, errors.Join(err, commitErr)
 	}
 
-	return nil
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	// The untagged commit cannot change the output tag. Once tagging starts, allow
+	// a bounded wait for Docker's reply and retain the reservation if it is lost.
+	tagCtx, cancelTag := context.WithTimeout(context.WithoutCancel(ctx), buildDockerTimeout)
+	started, err := b.c.Tag(tagCtx, imageID, imageRef)
+	cancelTag()
+	if err != nil {
+		return started, err
+	}
+
+	return false, b.removeBuildContainer(ctx, containerID)
+}
+
+func (b *Boxen) removeBuildContainer(ctx context.Context, containerID string) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), buildDockerTimeout)
+	defer cancel()
+
+	return b.c.Rm(cleanupCtx, b.l, containerID)
+}
+
+func buildImageReference(registry, tag, profile, resolvedVersion string) string {
+	var imageID strings.Builder
+
+	if registry != "" {
+		imageID.WriteString(registry)
+		imageID.WriteString("/")
+	}
+
+	if tag == "latest" && resolvedVersion != "" {
+		tag = resolvedVersion
+	}
+
+	fmt.Fprintf(&imageID, "boxen-%s:%s", profile, tag)
+
+	return imageID.String()
 }
 
 func (b *Boxen) prepareBuild(diskImage, profile string) error {
@@ -198,9 +313,10 @@ func (b *Boxen) prepareBuild(diskImage, profile string) error {
 	return nil
 }
 
-func buildBuilderEnv(host string, vmConsole bool) []string {
+func buildBuilderEnv(host string, port int, vmConsole bool) []string {
 	env := []string{
 		fmt.Sprintf("%s=%s", boxenconstants.EnvServerHost, host),
+		fmt.Sprintf("%s=%d", boxenconstants.EnvServerPort, port),
 	}
 
 	if vmConsole {

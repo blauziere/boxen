@@ -31,13 +31,15 @@ type Runtime interface {
 		l *slog.Logger,
 		cfg *boxencontainertypes.ExecConfig,
 	) error
+	ReserveImage(ctx context.Context, builderImage, imageRef, builderName string) (string, error)
+	Wait(ctx context.Context, containerID string) error
 	Commit(
 		ctx context.Context,
 		l *slog.Logger,
-		containerID,
-		imageID string,
+		containerID string,
 		natPorts []boxenprofile.NatPort,
-	) error
+	) (string, error)
+	Tag(ctx context.Context, imageID, imageRef string) (started bool, err error)
 	Rm(
 		ctx context.Context,
 		l *slog.Logger,

@@ -43,7 +43,10 @@ func (b *Boxen) Logger(
 		b.l.Log(stream.Context(), level, msg, args...)
 
 		if level == slog.LevelError {
-			b.agentExited <- struct{}{}
+			select {
+			case b.agentExited <- struct{}{}:
+			default:
+			}
 		}
 	}
 }

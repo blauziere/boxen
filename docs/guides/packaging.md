@@ -51,16 +51,18 @@ This produces `ghcr.io/my-org/boxen-nvidia_cumulusvx:5.16.1` in the local Docker
 
 The name is `[registry/]boxen-<profile.name>:<tag>`. With the default `latest` tag, a resolved disk version becomes the tag if one is available. An explicit non-`latest` tag wins. Passing `--tag latest` still allows version resolution to replace it.
 
+You can run independent `boxen build` commands in parallel, including builds of the same profile. Give each build a distinct output tag if they would otherwise resolve to the same image reference. Boxen reserves each output reference on its Docker daemon and rejects overlapping builds of the same reference, even from separate users or hosts.
+
 ## What happens during a build
 
 1. **Resolve inputs.** The CLI checks the disk path, reads the profile, verifies that its extra files exist and are not directories, and extracts `resolvedVersion` using `versionPattern`.
-2. **Start the builder.** The host listens on TCP 10329 and launches `boxen-<profile.name>-builder` as a privileged Docker container.
+2. **Start the builder.** The host binds an available TCP port and launches `boxen-<profile.name>-builder-<uuid>` as a privileged Docker container. Boxen logs its name and ID.
 3. **Transfer files.** The agent requests the profile, disk, and extra files. It writes `profile.yaml` for the future runtime.
 4. **Convert the disk.** `qemu-img convert -O qcow2` creates `disk.qcow2` and the transferred source copy is removed.
 5. **Prepare and boot.** `prePackagingCommands` run through `/bin/bash -c`, the optional `virtualMachine.configure` Starlark function derives VM settings, then QEMU starts with packaging-specific arguments.
 6. **Automate the console.** `packaging.process` handles dialogs, credentials, and baseline configuration over serial TCP 5001.
 7. **Finalize the disk.** Boxen closes its console, kills QEMU, optionally runs `virt-sparsify --compress`, and executes `postPackagingCommands`.
-8. **Commit the image.** The host changes the entrypoint to `/boxen/boxen run`, records applicable exposed ports, commits the image, and removes the completed builder.
+8. **Commit and tag the image.** The host changes the entrypoint to `/boxen/boxen run`, records applicable exposed ports, commits an untagged image, and then applies the requested tag. On success it removes the completed builder and the reservation.
 
 The profile controls guest configuration and saving it. Ending a `write` step means the lines were sent; add a `readUntil` step to confirm a save or commit completed. A guest shutdown step is useful when the OS needs an orderly flush before QEMU stops.
 
@@ -80,13 +82,13 @@ This transfers and converts the disk, runs pre-packaging commands, and boots the
 Leave telnet with `Ctrl+]`, then `q`. Reconnect with:
 
 ```sh
-docker exec -it boxen-<profile-name>-builder telnet 127.0.0.1 5001
+docker exec -it <builder-id> telnet 127.0.0.1 5001
 ```
 
-After inspection, remove that specific builder before starting another build with the same profile:
+After inspection, remove that specific builder:
 
 ```sh
-docker rm -f boxen-<profile-name>-builder
+docker rm -f <builder-id>
 ```
 
 ## If a build fails
@@ -94,12 +96,12 @@ docker rm -f boxen-<profile-name>-builder
 The failed builder can remain for inspection. Capture its logs and console transcript before removing it:
 
 ```sh
-docker logs boxen-<profile-name>-builder
-docker cp boxen-<profile-name>-builder:/boxen/package.boot.log ./package.boot.log
-docker cp boxen-<profile-name>-builder:/boxen/package.console.log ./package.console.log
+docker logs <builder-id>
+docker cp <builder-id>:/boxen/package.boot.log ./package.boot.log
+docker cp <builder-id>:/boxen/package.console.log ./package.console.log
 ```
 
-During packaging, `docker exec boxen-<profile-name>-builder tail -f /boxen/package.boot.log`
+During packaging, `docker exec <builder-id> tail -f /boxen/package.boot.log`
 shows only the guest's serial output. Recording starts when QEMU launches, including with
 `--vm-console`. The successful image retains `package.boot.log`, so you can also copy it from
 a container started from that image after the builder has been removed.

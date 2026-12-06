@@ -1,12 +1,12 @@
 # Troubleshooting
 
-Identify whether the problem occurs during image packaging, guest provisioning, or traffic forwarding. Start with the host log and the relevant container's log, then inspect the console transcript.
+Identify whether the problem occurs during image packaging, guest provisioning, or traffic forwarding. Start with the host log and the relevant container's log, then inspect the console transcript. Use the builder ID logged by the build you are investigating.
 
 ## Useful diagnostics
 
 ```sh
 docker ps -a --filter name=boxen
-docker logs boxen-<profile-name>-builder
+docker logs <builder-id>
 docker logs clab-<lab>-<node>
 docker exec clab-<lab>-<node> cat /health
 docker exec clab-<lab>-<node> ip -br link
@@ -15,14 +15,14 @@ docker exec clab-<lab>-<node> ip -br link
 Copy transcripts without changing the guest:
 
 ```sh
-docker cp boxen-<profile-name>-builder:/boxen/package.console.log ./package.console.log
+docker cp <builder-id>:/boxen/package.console.log ./package.console.log
 docker cp clab-<lab>-<node>:/boxen/run.console.log ./run.console.log
 ```
 
 For guest output without Boxen's step messages or matching markers, follow the boot log:
 
 ```sh
-docker exec boxen-<profile-name>-builder tail -f /boxen/package.boot.log
+docker exec <builder-id> tail -f /boxen/package.boot.log
 docker exec clab-<lab>-<node> tail -f /boxen/boot.log
 ```
 
@@ -55,9 +55,9 @@ An existing path is the most reliable way to select a customized profile. Rebuil
 
 ## Builder cannot reach the host
 
-The host CLI listens on TCP 10329 and passes a selected non-loopback IPv4 address to the builder. Check host firewall rules, VPN routing, and whether the selected address is reachable from Docker. A remote daemon or Docker Desktop network can prevent that connection.
+The host CLI binds an available TCP port and passes it with a selected non-loopback IPv4 address to the builder. Check host firewall rules, VPN routing, and whether the selected address is reachable from Docker. A remote daemon or Docker Desktop network can prevent that connection.
 
-`BOXEN_LISTEN_HOST` changes the bind address, but does not override the advertised address chosen from the host's interfaces. `BOXEN_LISTEN_PORT` is declared in the code but is not currently read; the port remains 10329.
+`BOXEN_LISTEN_HOST` changes the bind address, but does not override the advertised address chosen from the host's interfaces. Set `BOXEN_LISTEN_PORT` for a fixed port if your firewall requires one. If a custom builder predates `BOXEN_SERVER_PORT`, use a matching builder image or set `BOXEN_LISTEN_PORT=10329` for that build.
 
 ## Docker reports a missing builder image
 
@@ -71,15 +71,15 @@ BOXEN_BUILDER_IMAGE=boxen-agent:dev boxen build \
 
 The source-built CLI defaults to version `0.0.0`. `BOXEN_IMAGE` changes the Make target's tag; `BOXEN_BUILDER_IMAGE` changes the host CLI's selection. When using a custom tag, set both where needed.
 
-## Builder name already exists
+## Another build is targeting the same image
 
-A failed build or `--vm-console` session can leave `boxen-<profile-name>-builder`. Inspect and copy its logs, then remove that specific container:
+Two builds with the same profile and detected disk version can resolve to the same output image. Use a distinct `--tag` or wait until the active build finishes. A stopped `boxen-tag-lock-…` container is Boxen's reservation for the tag. If the build was interrupted and the reservation remains, check the owner and output in its `boxen.build.builder` and `boxen.build.output` labels. Only remove that reservation once you have confirmed the owning build is gone and Docker is no longer publishing its tag. Do not prune reservations while builds are active.
+
+A retained builder from a failed build or a `--vm-console` session does not by itself block a new build. Inspect and copy its logs, then remove that specific container:
 
 ```sh
-docker rm -f boxen-<profile-name>-builder
+docker rm -f <builder-id>
 ```
-
-The next build can then reuse its name. Builds for the same profile should not run concurrently.
 
 ## Missing extra file or firmware
 

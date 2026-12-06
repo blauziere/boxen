@@ -12,6 +12,7 @@ const (
 	EnvBuilderImage = "BOXEN_BUILDER_IMAGE"
 
 	EnvServerHost = "BOXEN_SERVER_HOST"
+	EnvServerPort = "BOXEN_SERVER_PORT"
 
 	EnvVMConsole = "BOXEN_VM_CONSOLE"
 

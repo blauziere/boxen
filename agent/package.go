@@ -3,12 +3,16 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	boxenconstants "github.com/carlmontanari/boxen/constants"
+	boxenerrors "github.com/carlmontanari/boxen/errors"
 	boxenprofile "github.com/carlmontanari/boxen/profile"
 	boxenprotov1 "github.com/carlmontanari/boxen/proto/v1"
 	"go.yaml.in/yaml/v4"
@@ -48,10 +52,15 @@ func (a *Agent) Package(ctx context.Context, host string) error {
 		_ = os.Remove(instanceStdoutLog)
 	}()
 
-	var err error
+	addr, err := packageServerAddress(host)
+	if err != nil {
+		a.l.Error("invalid builder RPC address", "error", err.Error())
+
+		return err
+	}
 
 	a.c, err = grpc.NewClient(
-		fmt.Sprintf("%s:%d", host, boxenconstants.DefaultBoxenListenPort),
+		addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	if err != nil {
@@ -102,6 +111,22 @@ func (a *Agent) Package(ctx context.Context, host string) error {
 
 		return nil
 	}
+}
+
+func packageServerAddress(host string) (string, error) {
+	port := boxenconstants.DefaultBoxenListenPort
+
+	if value, present := os.LookupEnv(boxenconstants.EnvServerPort); present {
+		parsed, err := strconv.ParseUint(value, 10, 16)
+		if err != nil || parsed == 0 {
+			return "", fmt.Errorf("%w: %s must be a TCP port from 1 to 65535, got %q",
+				boxenerrors.ErrBoxen, boxenconstants.EnvServerPort, value)
+		}
+
+		port = int(parsed)
+	}
+
+	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port)), nil
 }
 
 func (a *Agent) startPackage(ctx context.Context, errs chan error) {

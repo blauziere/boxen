@@ -33,7 +33,7 @@ boxen package --server <host-ip>
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--server` | Required, or `BOXEN_SERVER_HOST` | Host-side RPC server address; the agent connects on TCP 10329 |
+| `--server` | Required, or `BOXEN_SERVER_HOST` | Host-side RPC server address; the agent uses `BOXEN_SERVER_PORT` when set, otherwise TCP 10329 |
 | `--logLevel` | `debug` | Logging level |
 
 It requests the profile and files from the host, prepares the disk, runs the packaging process, and reports completion. Users normally invoke `boxen build` instead of calling this command directly.
