@@ -30,8 +30,13 @@ func (a *Agent) Run(
 	password,
 	hostname,
 	connectionMode string,
-) error {
+) (err error) {
 	a.l.Info("boxen run starting...")
+	defer func() {
+		if err != nil {
+			a.l.Error("received error from run process, exiting", "error", err.Error())
+		}
+	}()
 
 	var stateDir string
 	if path, configured := os.LookupEnv(boxenconstants.EnvStateDir); configured {
@@ -47,8 +52,7 @@ func (a *Agent) Run(
 		}
 	}
 
-	err := a.runLoadProfile()
-	if err != nil {
+	if err := a.runLoadProfile(); err != nil {
 		return err
 	}
 
@@ -82,9 +86,6 @@ func (a *Agent) Run(
 		case err = <-errs:
 		default:
 		}
-	}
-	if err != nil {
-		a.l.Error("received error from run process, exiting", "error", err.Error())
 	}
 
 	return err

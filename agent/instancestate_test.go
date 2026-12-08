@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -111,9 +112,16 @@ func TestPersistentInstanceRejectsIncompatibleState(t *testing.T) {
 	if err := a.preparePersistentInstance(t.Context(), stateDir); err != nil {
 		t.Fatal(err)
 	}
-	err = NewAgent(slog.LevelError).Run(t.Context(), "", "", "", "")
-	if err == nil || !strings.Contains(err.Error(), "already in use") {
+	var logs bytes.Buffer
+	owner := NewAgent(slog.LevelError)
+	owner.l = adaptSlog(slog.New(slog.NewTextHandler(&logs, nil)))
+	err = owner.Run(t.Context(), "", "", "", "")
+	if err == nil || !strings.Contains(err.Error(), "state directory is already in use") {
 		t.Fatalf("expected lock contention, got %v", err)
+	}
+	if got := logs.String(); strings.Count(got, "state directory is already in use") != 1 ||
+		!strings.Contains(got, boxenconstants.EnvStateDir) || !strings.Contains(got, stateDir) {
+		t.Fatalf("expected one lock error identifying the state directory, got %q", got)
 	}
 
 	t.Setenv(boxenconstants.EnvClabUUID, "123e4567-e89b-12d3-a456-426614174000")
@@ -230,10 +238,15 @@ func launchPersistentTestVM(t *testing.T, slots int) (agent *Agent, launchArgs [
 		t.Fatal(err)
 	}
 
+	var logs bytes.Buffer
 	a := NewAgent(slog.LevelError)
+	a.l = adaptSlog(slog.New(slog.NewTextHandler(&logs, nil)))
 	if err := a.Run(t.Context(), "", "", "", ""); err == nil ||
 		!strings.Contains(err.Error(), "test QEMU launched") {
 		t.Fatalf("expected test QEMU startup error, got %v", err)
+	}
+	if got := logs.String(); strings.Count(got, "test QEMU launched") != 1 {
+		t.Fatalf("expected one logged QEMU startup error, got %q", got)
 	}
 	args, err := os.ReadFile("qemu.args")
 	if err != nil {
