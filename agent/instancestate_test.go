@@ -22,7 +22,7 @@ import (
 
 func TestPersistentInstanceState(t *testing.T) {
 	stateDir := persistentStateTestDir(t)
-	overlay := filepath.Join(stateDir, boxenconstants.RunDiskFilename)
+	overlay := filepath.Join(stateDir, instanceStateDirname, boxenconstants.RunDiskFilename)
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 	t.Setenv(boxenconstants.EnvClabIntfPrefix, "eth")
@@ -117,7 +117,7 @@ func TestPersistentInstanceRejectsIncompatibleState(t *testing.T) {
 	}
 
 	t.Setenv(boxenconstants.EnvClabUUID, "123e4567-e89b-12d3-a456-426614174000")
-	path := filepath.Join(stateDir, boxenconstants.InstanceUUIDFilename)
+	path := filepath.Join(stateDir, instanceStateDirname, boxenconstants.InstanceUUIDFilename)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +133,53 @@ func TestPersistentInstanceRejectsIncompatibleState(t *testing.T) {
 	if err := a.preparePersistentInstance(t.Context(), stateDir); err == nil ||
 		!strings.Contains(err.Error(), "fingerprint mismatch") {
 		t.Fatalf("expected backing disk mismatch, got %v", err)
+	}
+}
+
+func TestPersistentInstanceRetriesInterruptedInitialization(t *testing.T) {
+	stateDir := persistentStateTestDir(t)
+	lock, err := lockInstanceState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+
+	backing, err := filepath.Abs(boxenconstants.DiskFilename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staging := filepath.Join(stateDir, instanceStagingPrefix+"interrupted")
+	if err := os.Mkdir(staging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a stop after qemu-img finished but before the UUID and metadata were written.
+	oldOverlay := filepath.Join(staging, boxenconstants.RunDiskFilename)
+	a := NewAgent(slog.LevelError)
+	if err := a.createOverlay(t.Context(), oldOverlay, backing); err != nil {
+		t.Fatal(err)
+	}
+
+	a.p.VirtualMachine = &boxenprofile.VirtualMachine{}
+	if err := a.preparePersistentInstance(t.Context(), stateDir); err != nil {
+		t.Fatal(err)
+	}
+	overlay := filepath.Join(stateDir, instanceStateDirname, boxenconstants.RunDiskFilename)
+	if a.p.RunDisk != overlay || a.p.InstanceUUID == "" {
+		t.Fatalf(
+			"retry did not select committed state: disk %q, UUID %q",
+			a.p.RunDisk,
+			a.p.InstanceUUID,
+		)
+	}
+
+	reopened := NewAgent(slog.LevelError)
+	reopened.p.VirtualMachine = &boxenprofile.VirtualMachine{}
+	if err := reopened.preparePersistentInstance(t.Context(), stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if reopened.p.RunDisk != overlay || reopened.p.InstanceUUID != a.p.InstanceUUID {
+		t.Fatal("the next run did not reuse the state published by the retry")
 	}
 }
 

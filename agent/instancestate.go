@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -24,6 +25,8 @@ import (
 const (
 	instanceStatePermissions = 0o644
 	instanceMetadataFilename = "instance.json"
+	instanceStateDirname     = "instance"
+	instanceStagingPrefix    = ".instance-"
 )
 
 // runPrepareDisk creates the qcow2 overlay the VM writes to, backed by the packaged disk. The
@@ -171,12 +174,9 @@ type instanceMetadata struct {
 	ManagementMAC string   `json:"managementMAC"`
 }
 
-// preparePersistentInstance runs under the state directory lock. Any one state file marks the
-// directory as initialized; missing or invalid files in such a directory must never be replaced.
+// preparePersistentInstance runs under the state directory lock. Published state must be
+// complete and compatible; a staging directory is never used to boot QEMU.
 func (a *Agent) preparePersistentInstance(ctx context.Context, dir string) error {
-	overlay := filepath.Join(dir, boxenconstants.RunDiskFilename)
-	uuidPath := filepath.Join(dir, boxenconstants.InstanceUUIDFilename)
-	metadataPath := filepath.Join(dir, instanceMetadataFilename)
 	backing, err := filepath.Abs(boxenconstants.DiskFilename)
 	if err != nil {
 		return err
@@ -192,67 +192,118 @@ func (a *Agent) preparePersistentInstance(ctx context.Context, dir string) error
 		return err
 	}
 
-	existing, err := hasInstanceState(overlay, uuidPath, metadataPath, overlay+".tmp")
+	state, existing, err := persistentInstancePath(dir)
 	if err != nil {
 		return err
 	}
 
+	overlay := filepath.Join(state, boxenconstants.RunDiskFilename)
+	metadataPath := filepath.Join(state, instanceMetadataFilename)
 	metadata := instanceMetadata{BackingSHA256: fingerprint}
 	var storedUUID string
 	if existing {
+		uuidPath := filepath.Join(state, boxenconstants.InstanceUUIDFilename)
 		metadata, storedUUID, err = readInstanceState(metadataPath, uuidPath, fingerprint)
 		if err != nil {
 			return err
 		}
 
-		err = verifyOverlay(ctx, overlay, backing)
-	} else if err = a.createOverlay(ctx, overlay, backing); err == nil {
+		if err := verifyOverlay(ctx, overlay, backing); err != nil {
+			return err
+		}
+	}
+
+	changed := a.resolvePersistentMACs(&metadata)
+	switch {
+	case !existing:
 		storedUUID = uuid.NewString()
-		err = os.WriteFile(uuidPath, []byte(storedUUID+"\n"), instanceStatePermissions)
+		err = a.initializePersistentInstance(ctx, state, backing, storedUUID, metadata)
+	case changed:
+		err = writeInstanceMetadata(metadataPath, metadata)
 	}
 	if err != nil {
 		return err
 	}
 
 	a.p.RunDisk = overlay
-	a.p.InstanceUUID = storedUUID
-	if overrideUUID != "" {
-		a.p.InstanceUUID = overrideUUID
-	}
+	a.p.InstanceUUID = cmp.Or(overrideUUID, storedUUID)
 
-	a.p.ResolvePersistentNICMACs(metadata.DataNICMACs, metadata.ManagementMAC)
-
-	// Retain MACs for unused slots and leave the saved automatic management MAC alone when
-	// an explicit override or legacy NAT is in use.
-	data := a.p.DataNICMACs
-	management := a.p.ManagementNICMAC
-	if existing && len(data) <= len(metadata.DataNICMACs) &&
-		(management == "" || management == metadata.ManagementMAC) {
-		return nil
-	}
-
-	if len(data) > len(metadata.DataNICMACs) {
-		metadata.DataNICMACs = data
-	}
-	if management != "" {
-		metadata.ManagementMAC = management
-	}
-
-	return writeInstanceMetadata(metadataPath, metadata)
+	return nil
 }
 
-func hasInstanceState(paths ...string) (bool, error) {
-	for _, path := range paths {
-		_, err := os.Lstat(path)
+func (a *Agent) resolvePersistentMACs(metadata *instanceMetadata) bool {
+	a.p.ResolvePersistentNICMACs(metadata.DataNICMACs, metadata.ManagementMAC)
+	// Retain MACs for unused slots and leave the saved automatic management MAC alone when
+	// an explicit override or legacy NAT is in use.
+	changed := false
+	if len(a.p.DataNICMACs) > len(metadata.DataNICMACs) {
+		metadata.DataNICMACs = a.p.DataNICMACs
+		changed = true
+	}
+	if mac := a.p.ManagementNICMAC; mac != "" && mac != metadata.ManagementMAC {
+		metadata.ManagementMAC = mac
+		changed = true
+	}
+
+	return changed
+}
+
+func (a *Agent) initializePersistentInstance(
+	ctx context.Context, state, backing, id string, metadata instanceMetadata,
+) error {
+	// Keep all files on the same filesystem so the single rename publishes them together.
+	// A unique name lets a later run ignore any staging files left by an interrupted run.
+	staging, err := os.MkdirTemp(filepath.Dir(state), instanceStagingPrefix)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(staging) }()
+
+	if err := a.createOverlay(
+		ctx,
+		filepath.Join(staging, boxenconstants.RunDiskFilename),
+		backing,
+	); err != nil {
+		return err
+	}
+
+	uuidPath := filepath.Join(staging, boxenconstants.InstanceUUIDFilename)
+	if err := os.WriteFile(uuidPath, []byte(id+"\n"), instanceStatePermissions); err != nil {
+		return err
+	}
+	if err := writeInstanceMetadata(
+		filepath.Join(staging, instanceMetadataFilename),
+		metadata,
+	); err != nil {
+		return err
+	}
+
+	return os.Rename(staging, state)
+}
+
+func persistentInstancePath(dir string) (path string, existing bool, err error) {
+	state := filepath.Join(dir, instanceStateDirname)
+	if _, err := os.Lstat(state); !errors.Is(err, fs.ErrNotExist) {
+		return state, err == nil, err
+	}
+
+	// The original layout stored the files directly in the mount. Any published file there
+	// still requires the complete set, but an overlay .tmp alone was never used by QEMU.
+	for _, name := range []string{
+		boxenconstants.RunDiskFilename,
+		boxenconstants.InstanceUUIDFilename,
+		instanceMetadataFilename,
+	} {
+		_, err := os.Lstat(filepath.Join(dir, name))
 		if err == nil {
-			return true, nil
+			return dir, true, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
-			return false, err
+			return "", false, err
 		}
 	}
 
-	return false, nil
+	return state, false, nil
 }
 
 func backingFingerprint(path string) (string, error) {

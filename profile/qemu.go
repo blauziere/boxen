@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -147,11 +148,25 @@ func (p *Profile) QemuArgs(isPackaging bool) ([]string, error) {
 func useRunDisk(args []string, path string) []string {
 	const fileOpt = "file="
 
+	backing, backingErr := filepath.Abs(boxenconstants.DiskFilename)
+	isPackagedDisk := func(value string) bool {
+		if value == boxenconstants.DiskFilename {
+			return true
+		}
+		if backingErr != nil || filepath.Base(value) != boxenconstants.DiskFilename {
+			return false
+		}
+
+		absolute, err := filepath.Abs(value)
+
+		return err == nil && absolute == backing
+	}
+
 	// QEMU escapes a literal comma by doubling it in drive options.
 	drivePath := strings.ReplaceAll(path, ",", ",,")
 
 	for idx, arg := range args {
-		if arg == boxenconstants.DiskFilename {
+		if isPackagedDisk(arg) {
 			args[idx] = path
 
 			continue
@@ -161,14 +176,7 @@ func useRunDisk(args []string, path string) []string {
 
 		for optIdx, opt := range opts {
 			value, ok := strings.CutPrefix(opt, fileOpt)
-			if !ok {
-				continue
-			}
-
-			// match the packaged disk by exact name or as a path suffix, so both relative and
-			// absolute references are covered; disk.qcow2.bak and friends stay untouched
-			if value != boxenconstants.DiskFilename &&
-				!strings.HasSuffix(value, "/"+boxenconstants.DiskFilename) {
+			if !ok || !isPackagedDisk(value) {
 				continue
 			}
 
